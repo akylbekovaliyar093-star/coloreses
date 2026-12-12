@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <cmath>
-#include <string>
+#include <atomic>
+#include <thread>
+#include <algorithm>
 
 static HBITMAP g_snapshot = nullptr;
 static HDC g_snapshotDC = nullptr;
@@ -11,6 +13,7 @@ static int g_width = 0, g_height = 0;
 static ULONGLONG g_started = 0;
 static constexpr ULONGLONG DURATION_MS = 8ULL * 60ULL * 1000ULL;
 static constexpr UINT_PTR TIMER_ID = 1;
+static std::atomic<bool> g_soundRunning{false};
 
 static void CaptureDesktop() {
     g_width = GetSystemMetrics(SM_CXSCREEN);
@@ -28,6 +31,27 @@ static void ReleaseSnapshot() {
     if (g_snapshot) DeleteObject(g_snapshot);
     g_snapshotDC = nullptr;
     g_snapshot = nullptr;
+}
+
+static void GlitchSoundLoop() {
+    // Short, moderate-volume system tones; no audio files or device changes.
+    const DWORD tones[][2] = {
+        {880, 75}, {520, 65}, {1040, 90},
+        {660, 55}, {440, 80}, {990, 65},
+        {740, 70}, {370, 95}, {920, 60}
+    };
+    unsigned index = 0;
+    while (g_soundRunning.load()) {
+        const DWORD waitMs = 4200 + (GetTickCount() % 2200);
+        for (DWORD elapsed = 0; elapsed < waitMs && g_soundRunning.load(); elapsed += 100)
+            Sleep(100);
+        if (!g_soundRunning.load()) break;
+        const auto& tone = tones[index++ % (sizeof(tones) / sizeof(tones[0]))];
+        Beep(tone[0], tone[1]);
+        if ((index % 3) == 0 && g_soundRunning.load()) {
+            Beep(tones[(index + 2) % (sizeof(tones) / sizeof(tones[0]))][0], 55);
+        }
+    }
 }
 
 static void ShowPrankNote() {
@@ -49,35 +73,67 @@ static void PaintDistortion(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC target = BeginPaint(hwnd, &ps);
     RECT area{0, 0, g_width, g_height};
-    HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    FillRect(target, &area, black);
+    FillRect(target, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
 
     if (g_snapshotDC) {
         const ULONGLONG elapsed = GetTickCount64() - g_started;
         const double t = elapsed / 1000.0;
-        const int band = 18;
+        const int mode = (int)((elapsed / 11000ULL) % 5ULL);
+        const int band = (mode == 2) ? 9 : 18;
+
         for (int y = 0; y < g_height; y += band) {
-            const int h = min(band, g_height - y);
-            const double wave = sin((y * 0.035) + (t * 2.1)) * (10.0 + 16.0 * (0.5 + 0.5 * sin(t * 0.7)));
-            const double ripple = sin((y * 0.011) - (t * 1.4)) * 8.0;
-            const int dx = (int)(wave + ripple);
-            BitBlt(target, dx, y, g_width - dx, h, g_snapshotDC, 0, y, SRCCOPY);
-            if (dx > 0) BitBlt(target, 0, y, dx, h, g_snapshotDC, g_width - dx, y, SRCCOPY);
-            if (dx < 0) BitBlt(target, 0, y, -dx, h, g_snapshotDC, g_width + dx, y, SRCCOPY);
+            const int h = std::min(band, g_height - y);
+            int dx = 0;
+            int sy = y;
+
+            switch (mode) {
+            case 0: // Liquid horizontal waves
+                dx = (int)(sin(y * 0.035 + t * 2.4) * 24 +
+                           sin(y * 0.012 - t * 1.6) * 12);
+                break;
+            case 1: // Vertical wobble / rolling screen
+                sy = std::clamp(y + (int)(sin(t * 2.0 + y * 0.018) * 16), 0, g_height - h);
+                dx = (int)(sin(t * 3.0 + y * 0.025) * 12);
+                break;
+            case 2: // Fast horizontal tearing
+                dx = (int)(sin(t * 7.0 + y * 0.13) * 34);
+                if (((y / band) % 7) == 0) dx += (int)(sin(t * 11.0) * 20);
+                break;
+            case 3: // Wobbling zoom-like bands
+                dx = (int)(sin(y * 0.06 + t * 1.2) * 28);
+                sy = std::clamp(y + (int)(sin(t * 1.8 + y * 0.01) * 10), 0, g_height - h);
+                break;
+            default: // Slow wave with occasional jitter
+                dx = (int)(sin(y * 0.025 - t * 2.8) * 19);
+                if (((y / band) % 11) == 0) dx += (int)(sin(t * 13.0) * 12);
+                break;
+            }
+
+            BitBlt(target, dx, y, g_width - abs(dx), h, g_snapshotDC,
+                   dx < 0 ? -dx : 0, sy, SRCCOPY);
+            if (dx > 0) BitBlt(target, 0, y, dx, h, g_snapshotDC, g_width - dx, sy, SRCCOPY);
+            if (dx < 0) BitBlt(target, g_width + dx, y, -dx, h, g_snapshotDC, 0, sy, SRCCOPY);
         }
-        const int shake = (int)(sin(t * 8.0) * 3.0);
-        if (shake != 0) {
-            BitBlt(target, 0, 0, g_width, g_height, target, shake, 0, SRCCOPY);
+
+        // Brief color-channel offsets make the picture look digitally glitched.
+        if (mode == 2 || mode == 4) {
+            const int offset = 3 + (int)(fabs(sin(t * 5.0)) * 7);
+            BitBlt(target, offset, 0, g_width - offset, g_height, g_snapshotDC, 0, 0, SRCINVERT);
+            BitBlt(target, 0, 0, g_width - offset, g_height, g_snapshotDC, offset, 0, SRCINVERT);
+        }
+        if (mode == 1 || mode == 3) {
+            const int shake = (int)(sin(t * 9.0) * 5);
+            if (shake > 0) BitBlt(target, 0, 0, g_width - shake, g_height, target, shake, 0, SRCCOPY);
         }
     }
 
     SetBkMode(target, TRANSPARENT);
     SetTextColor(target, RGB(255, 255, 255));
     HFONT font = CreateFontW(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     HFONT old = (HFONT)SelectObject(target, font);
-    const wchar_t* hint = L"SCREEN EFFECT PRANK  |  Press ESC to stop";
+    const wchar_t* hint = L"COLORESES GLITCH PRANK  |  Press ESC to stop";
     RECT hintRect{18, 16, g_width - 18, 48};
     DrawTextW(target, hint, -1, &hintRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     SelectObject(target, old);
@@ -89,11 +145,14 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     switch (msg) {
     case WM_CREATE:
         g_started = GetTickCount64();
+        g_soundRunning = true;
+        std::thread(GlitchSoundLoop).detach();
         SetTimer(hwnd, TIMER_ID, 33, nullptr);
         return 0;
     case WM_TIMER:
         if (GetTickCount64() - g_started >= DURATION_MS) {
             KillTimer(hwnd, TIMER_ID);
+            g_soundRunning = false;
             DestroyWindow(hwnd);
             return 0;
         }
@@ -102,6 +161,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) {
             KillTimer(hwnd, TIMER_ID);
+            g_soundRunning = false;
             DestroyWindow(hwnd);
             return 0;
         }
@@ -112,6 +172,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_ERASEBKGND:
         return 1;
     case WM_DESTROY:
+        g_soundRunning = false;
         PostQuitMessage(0);
         return 0;
     }
@@ -135,13 +196,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         0, 0, g_width, g_height,
         nullptr, nullptr, instance, nullptr
     );
-
     if (!hwnd) {
         ReleaseSnapshot();
         return 1;
     }
 
     ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
     UpdateWindow(hwnd);
 
     MSG msg{};
@@ -150,8 +212,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    g_soundRunning = false;
     ReleaseSnapshot();
-    // ESC exits immediately without opening the note; normal timeout shows it.
     if (GetTickCount64() - g_started >= DURATION_MS) ShowPrankNote();
     return 0;
 }
