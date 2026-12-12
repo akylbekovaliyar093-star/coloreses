@@ -5,6 +5,11 @@
 #include <atomic>
 #include <thread>
 #include <algorithm>
+#include <vector>
+#include <cstdint>
+#include <cstdlib>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 
 static HBITMAP g_snapshot = nullptr;
 static HDC g_snapshotDC = nullptr;
@@ -32,27 +37,76 @@ static void ReleaseSnapshot() {
     g_snapshot = nullptr;
 }
 
-static void GlitchSoundLoop() {
-    // Short, moderate-volume system tones; no audio files or device changes.
-    const DWORD tones[][2] = {
-        {880, 75}, {520, 65}, {1040, 90},
-        {660, 55}, {440, 80}, {990, 65},
-        {740, 70}, {370, 95}, {920, 60}
-    };
-    unsigned index = 0;
-    while (g_soundRunning.load()) {
-        const DWORD waitMs = 4200 + (GetTickCount() % 2200);
-        for (DWORD elapsed = 0; elapsed < waitMs && g_soundRunning.load(); elapsed += 100)
-            Sleep(100);
-        if (!g_soundRunning.load()) break;
-        const auto& tone = tones[index++ % (sizeof(tones) / sizeof(tones[0]))];
-        Beep(tone[0], tone[1]);
-        if ((index % 3) == 0 && g_soundRunning.load()) {
-            Beep(tones[(index + 2) % (sizeof(tones) / sizeof(tones[0]))][0], 55);
+static void PlayGlitchBurst(HWAVEOUT device, WAVEFORMATEX& format, unsigned seed) {
+    const int sampleRate = (int)format.nSamplesPerSec;
+    const int durationMs = 180 + (int)(seed % 360);
+    const size_t count = (size_t)sampleRate * durationMs / 1000;
+    std::vector<int16_t> samples(count);
+    double phase = 0.0;
+    double frequency = 90.0 + (seed % 1300);
+    unsigned state = seed * 747796405u + 2891336453u;
+
+    for (size_t i = 0; i < count; ++i) {
+        const int segment = (int)(i / (sampleRate / 35));
+        if (i % (sampleRate / 35) == 0) {
+            state = state * 1664525u + 1013904223u;
+            frequency = 70.0 + (state % 2400);
         }
+        phase += 6.283185307179586 * frequency / sampleRate;
+        state = state * 1664525u + 1013904223u;
+        const double noise = ((int)((state >> 16) & 0xFFFF) - 32768) / 32768.0;
+        const double square = (sin(phase) >= 0.0) ? 1.0 : -1.0;
+        const double carrier = sin(phase) * 0.55 + square * 0.18;
+        const double staticBurst = (segment % 4 == 0) ? noise * 0.65 : noise * 0.12;
+        const double envelope = (i < 120 ? i / 120.0 : 1.0) *
+            (i + 120 > count ? (count - i) / 120.0 : 1.0);
+        double value = (carrier + staticBurst) * envelope;
+        if ((state & 0x3FFu) < 5u) value *= 0.15; // tiny digital dropouts
+        if (value > 1.0) value = 1.0;
+        if (value < -1.0) value = -1.0;
+        samples[i] = (int16_t)(value * 6500.0); // moderate output level
+    }
+
+    WAVEHDR header{};
+    header.lpData = reinterpret_cast<LPSTR>(samples.data());
+    header.dwBufferLength = (DWORD)(samples.size() * sizeof(int16_t));
+    if (waveOutPrepareHeader(device, &header, sizeof(header)) == MMSYSERR_NOERROR) {
+        if (waveOutWrite(device, &header, sizeof(header)) == MMSYSERR_NOERROR) {
+            while (g_soundRunning.load() && !(header.dwFlags & WHDR_DONE)) Sleep(10);
+            if (!(header.dwFlags & WHDR_DONE)) waveOutReset(device);
+        }
+        waveOutUnprepareHeader(device, &header, sizeof(header));
     }
 }
 
+static void GlitchSoundLoop() {
+    WAVEFORMATEX format{};
+    format.wFormatTag = WAVE_FORMAT_PCM;
+    format.nChannels = 1;
+    format.nSamplesPerSec = 22050;
+    format.wBitsPerSample = 16;
+    format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
+    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+    HWAVEOUT device = nullptr;
+    if (waveOutOpen(&device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR)
+        return;
+
+    unsigned seed = GetTickCount();
+    while (g_soundRunning.load()) {
+        const DWORD waitMs = 1300 + (seed % 1900);
+        for (DWORD elapsed = 0; elapsed < waitMs && g_soundRunning.load(); elapsed += 50)
+            Sleep(50);
+        if (!g_soundRunning.load()) break;
+        seed = seed * 1664525u + 1013904223u;
+        PlayGlitchBurst(device, format, seed);
+        if ((seed & 3u) == 0u && g_soundRunning.load()) {
+            Sleep(55);
+            PlayGlitchBurst(device, format, seed ^ 0xA53C9E17u);
+        }
+    }
+    waveOutReset(device);
+    waveOutClose(device);
+}
 static void ShowPrankNote() {
     ShellExecuteW(nullptr, L"open", L"notepad.exe", nullptr, nullptr, SW_SHOWNORMAL);
     Sleep(900);
@@ -123,6 +177,41 @@ static void PaintDistortion(HWND hwnd) {
         if (mode == 1 || mode == 3) {
             const int shake = (int)(sin(t * 9.0) * 5);
             if (shake > 0) BitBlt(target, 0, 0, g_width - shake, g_height, target, shake, 0, SRCCOPY);
+        }
+    }
+
+    // Random digital artifacts: brief RGB bars, scanline flashes and image tearing.
+    {
+        const ULONGLONG frame = GetTickCount64() / 33ULL;
+        unsigned seed = (unsigned)(frame * 747796405u + 2891336453u);
+        auto nextRand = [&seed]() -> unsigned {
+            seed = seed * 1664525u + 1013904223u;
+            return seed;
+        };
+        if ((nextRand() % 4u) == 0u) {
+            const int bars = 1 + (int)(nextRand() % 5u);
+            for (int i = 0; i < bars; ++i) {
+                const int y = (int)(nextRand() % (unsigned)g_height);
+                const int h = 2 + (int)(nextRand() % 22u);
+                const int x = (int)(nextRand() % (unsigned)std::max(1, g_width / 3));
+                const int w = std::min(g_width - x, 25 + (int)(nextRand() % (unsigned)std::max(1, g_width / 2)));
+                const int palette = (int)(nextRand() % 3u);
+                COLORREF color = palette == 0 ? RGB(255, 30, 90) :
+                                 palette == 1 ? RGB(0, 220, 255) : RGB(230, 245, 255);
+                HBRUSH brush = CreateSolidBrush(color);
+                RECT glitchRect{x, y, x + w, std::min(g_height, y + h)};
+                FillRect(target, &glitchRect, brush);
+                DeleteObject(brush);
+            }
+        }
+        if ((frame % 7ULL) == 0ULL) {
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(185, 220, 255));
+            HPEN oldPen = (HPEN)SelectObject(target, pen);
+            const int y = (int)(nextRand() % (unsigned)g_height);
+            MoveToEx(target, 0, y, nullptr);
+            LineTo(target, g_width, y);
+            SelectObject(target, oldPen);
+            DeleteObject(pen);
         }
     }
 
