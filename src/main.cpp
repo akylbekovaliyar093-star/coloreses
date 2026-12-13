@@ -8,6 +8,9 @@
 #include <vector>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <random>
+#include <string>
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
 
@@ -37,76 +40,50 @@ static void ReleaseSnapshot() {
     g_snapshot = nullptr;
 }
 
-static void PlayGlitchBurst(HWAVEOUT device, WAVEFORMATEX& format, unsigned seed) {
-    const int sampleRate = (int)format.nSamplesPerSec;
-    const int durationMs = 180 + (int)(seed % 360);
-    const size_t count = (size_t)sampleRate * durationMs / 1000;
-    std::vector<int16_t> samples(count);
-    double phase = 0.0;
-    double frequency = 90.0 + (seed % 1300);
-    unsigned state = seed * 747796405u + 2891336453u;
-
-    for (size_t i = 0; i < count; ++i) {
-        const int segment = (int)(i / (sampleRate / 35));
-        if (i % (sampleRate / 35) == 0) {
-            state = state * 1664525u + 1013904223u;
-            frequency = 70.0 + (state % 2400);
-        }
-        phase += 6.283185307179586 * frequency / sampleRate;
-        state = state * 1664525u + 1013904223u;
-        const double noise = ((int)((state >> 16) & 0xFFFF) - 32768) / 32768.0;
-        const double square = (sin(phase) >= 0.0) ? 1.0 : -1.0;
-        const double carrier = sin(phase) * 0.55 + square * 0.18;
-        const double staticBurst = (segment % 4 == 0) ? noise * 0.65 : noise * 0.12;
-        const double envelope = (i < 120 ? i / 120.0 : 1.0) *
-            (i + 120 > count ? (count - i) / 120.0 : 1.0);
-        double value = (carrier + staticBurst) * envelope;
-        if ((state & 0x3FFu) < 5u) value *= 0.15; // tiny digital dropouts
-        if (value > 1.0) value = 1.0;
-        if (value < -1.0) value = -1.0;
-        samples[i] = (int16_t)(value * 6500.0); // moderate output level
-    }
-
-    WAVEHDR header{};
-    header.lpData = reinterpret_cast<LPSTR>(samples.data());
-    header.dwBufferLength = (DWORD)(samples.size() * sizeof(int16_t));
-    if (waveOutPrepareHeader(device, &header, sizeof(header)) == MMSYSERR_NOERROR) {
-        if (waveOutWrite(device, &header, sizeof(header)) == MMSYSERR_NOERROR) {
-            while (g_soundRunning.load() && !(header.dwFlags & WHDR_DONE)) Sleep(10);
-            if (!(header.dwFlags & WHDR_DONE)) waveOutReset(device);
-        }
-        waveOutUnprepareHeader(device, &header, sizeof(header));
-    }
+static std::wstring GetExeDirectory() {
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return std::filesystem::path(path).parent_path().wstring();
 }
 
-static void GlitchSoundLoop() {
-    WAVEFORMATEX format{};
-    format.wFormatTag = WAVE_FORMAT_PCM;
-    format.nChannels = 1;
-    format.nSamplesPerSec = 22050;
-    format.wBitsPerSample = 16;
-    format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
-    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
-    HWAVEOUT device = nullptr;
-    if (waveOutOpen(&device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR)
-        return;
+static DWORD GetWavDurationMs(const std::filesystem::path& path) {
+    const auto bytes = std::filesystem::file_size(path);
+    // Workflow converts every fragment to 22,050 Hz, mono, 16-bit PCM.
+    return static_cast<DWORD>((bytes > 44 ? bytes - 44 : 0) * 1000 / 44100);
+}
 
-    unsigned seed = GetTickCount();
-    while (g_soundRunning.load()) {
-        const DWORD waitMs = 1300 + (seed % 1900);
-        for (DWORD elapsed = 0; elapsed < waitMs && g_soundRunning.load(); elapsed += 50)
-            Sleep(50);
+static void MusicLoop() {
+    const std::filesystem::path folder =
+        std::filesystem::path(GetExeDirectory()) / L"music";
+    std::vector<std::filesystem::path> clips;
+
+    std::error_code ec;
+    if (std::filesystem::exists(folder, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+            if (ec) break;
+            if (entry.is_regular_file() && entry.path().extension() == L".wav")
+                clips.push_back(entry.path());
+        }
+    }
+
+    // Shuffle once, then play every prepared fragment at most once this run.
+    std::mt19937 rng(static_cast<unsigned>(GetTickCount64()));
+    std::shuffle(clips.begin(), clips.end(), rng);
+
+    for (const auto& clip : clips) {
         if (!g_soundRunning.load()) break;
-        seed = seed * 1664525u + 1013904223u;
-        PlayGlitchBurst(device, format, seed);
-        if ((seed & 3u) == 0u && g_soundRunning.load()) {
-            Sleep(55);
-            PlayGlitchBurst(device, format, seed ^ 0xA53C9E17u);
-        }
+        if (!PlaySoundW(clip.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT))
+            continue;
+
+        const DWORD duration = GetWavDurationMs(clip);
+        for (DWORD elapsed = 0; elapsed < duration && g_soundRunning.load(); elapsed += 40)
+            Sleep(40);
+        PlaySoundW(nullptr, nullptr, 0);
     }
-    waveOutReset(device);
-    waveOutClose(device);
+
+    PlaySoundW(nullptr, nullptr, 0);
 }
+
 static void PaintDistortion(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC target = BeginPaint(hwnd, &ps);
@@ -208,7 +185,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_CREATE:
         g_started = GetTickCount64();
         g_soundRunning = true;
-        std::thread(GlitchSoundLoop).detach();
+        std::thread(MusicLoop).detach();
         SetTimer(hwnd, TIMER_ID, 33, nullptr);
         return 0;
     case WM_TIMER:
