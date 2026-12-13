@@ -177,6 +177,64 @@ static void PaintDistortion(HWND hwnd) {
         }
     }
 
+    // Large neon geometric overlays inspired by the reference video's visual glitches.
+    // These are drawn only inside this prank window; no system windows or settings are changed.
+    {
+        const ULONGLONG frame = GetTickCount64() / 33ULL;
+        unsigned seed = (unsigned)(frame * 2246822519u + 3266489917u);
+        auto rnd = [&seed]() -> unsigned {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            return seed;
+        };
+        const COLORREF palette[] = {
+            RGB(255, 0, 190), RGB(0, 245, 255), RGB(190, 0, 255),
+            RGB(255, 230, 0), RGB(0, 255, 90), RGB(255, 55, 35)
+        };
+
+        // Large cropped blocks appear briefly near the screen edges.
+        if ((frame % 3ULL) != 0ULL) {
+            const int count = 2 + (int)(rnd() % 5u);
+            for (int i = 0; i < count; ++i) {
+                int w = 35 + (int)(rnd() % (unsigned)std::max(1, g_width / 4));
+                int h = 18 + (int)(rnd() % (unsigned)std::max(1, g_height / 7));
+                int x = (int)(rnd() % (unsigned)std::max(1, g_width));
+                int y = (int)(rnd() % (unsigned)std::max(1, g_height));
+                RECT r{ x, y, std::min(g_width, x + w), std::min(g_height, y + h) };
+                HBRUSH b = CreateSolidBrush(palette[rnd() % 6u]);
+                FillRect(target, &r, b);
+                DeleteObject(b);
+            }
+        }
+
+        // Angular neon shards and diagonal streaks create the layered, fractured look.
+        if ((frame % 5ULL) == 0ULL) {
+            for (int i = 0; i < 3; ++i) {
+                const int x = (int)(rnd() % (unsigned)std::max(1, g_width));
+                const int y = (int)(rnd() % (unsigned)std::max(1, g_height));
+                const int len = 50 + (int)(rnd() % (unsigned)std::max(1, g_width / 3));
+                const int thickness = 3 + (int)(rnd() % 10u);
+                HPEN pen = CreatePen(PS_SOLID, thickness, palette[rnd() % 6u]);
+                HPEN oldPen = (HPEN)SelectObject(target, pen);
+                MoveToEx(target, x, y, nullptr);
+                LineTo(target, std::clamp(x + len, 0, g_width),
+                               std::clamp(y + len / 2, 0, g_height));
+                SelectObject(target, oldPen);
+                DeleteObject(pen);
+            }
+        }
+
+        // Occasional short color inversion flash, limited to a small rectangle.
+        if ((frame % 19ULL) == 0ULL) {
+            int x = (int)(rnd() % (unsigned)std::max(1, g_width));
+            int y = (int)(rnd() % (unsigned)std::max(1, g_height));
+            int w = std::min(g_width - x, std::max(40, g_width / 5));
+            int h = std::min(g_height - y, std::max(30, g_height / 6));
+            PatBlt(target, x, y, w, h, DSTINVERT);
+        }
+    }
+
     EndPaint(hwnd, &ps);
 }
 
