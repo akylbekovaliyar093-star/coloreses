@@ -15,11 +15,36 @@ jobs:
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Install FFmpeg
+        shell: powershell
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Prepare shuffled music fragments
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path build\music | Out-Null
+          $track = 0
+          Get-ChildItem -Path music -Filter *.m4a | ForEach-Object {
+            $track++
+            $durationText = & ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $_.FullName
+            $duration = [double]::Parse($durationText, [Globalization.CultureInfo]::InvariantCulture)
+            $maxStart = [Math]::Max(0, $duration - 7)
+            $positions = @(0.32, 0.42, 0.52, 0.62)
+            $part = 0
+            foreach ($position in $positions) {
+              $part++
+              $start = [Math]::Min($maxStart, $duration * $position)
+              $output = "build/music/track$track-part$part.wav"
+              ffmpeg -y -v error -ss $start -i $_.FullName -t 7 -vn -ac 1 -ar 22050 -c:a pcm_s16le $output
+              if ($LASTEXITCODE -ne 0) { throw "FFmpeg failed for $($_.Name)" }
+            }
+          }
+
       - name: Build coloreses.exe
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib /OUT:build\coloreses.exe
+          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib winmm.lib /OUT:build\coloreses.exe
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
