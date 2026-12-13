@@ -107,21 +107,6 @@ static void GlitchSoundLoop() {
     waveOutReset(device);
     waveOutClose(device);
 }
-static void ShowPrankNote() {
-    ShellExecuteW(nullptr, L"open", L"notepad.exe", nullptr, nullptr, SW_SHOWNORMAL);
-    Sleep(900);
-    const wchar_t* message = L"this is prank :):):)";
-    for (const wchar_t* p = message; *p; ++p) {
-        INPUT in[2]{};
-        in[0].type = INPUT_KEYBOARD;
-        in[0].ki.wScan = *p;
-        in[0].ki.dwFlags = KEYEVENTF_UNICODE;
-        in[1] = in[0];
-        in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        SendInput(2, in, sizeof(INPUT));
-    }
-}
-
 static void PaintDistortion(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC target = BeginPaint(hwnd, &ps);
@@ -215,17 +200,6 @@ static void PaintDistortion(HWND hwnd) {
         }
     }
 
-    SetBkMode(target, TRANSPARENT);
-    SetTextColor(target, RGB(255, 255, 255));
-    HFONT font = CreateFontW(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    HFONT old = (HFONT)SelectObject(target, font);
-    const wchar_t* hint = L"COLORESES GLITCH PRANK  |  Press ESC to stop";
-    RECT hintRect{18, 16, g_width - 18, 48};
-    DrawTextW(target, hint, -1, &hintRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    SelectObject(target, old);
-    DeleteObject(font);
     EndPaint(hwnd, &ps);
 }
 
@@ -302,6 +276,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     g_soundRunning = false;
     ReleaseSnapshot();
-    if (GetTickCount64() - g_started >= DURATION_MS) ShowPrankNote();
     return 0;
 }
