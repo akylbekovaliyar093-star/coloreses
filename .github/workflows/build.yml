@@ -50,5 +50,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coloreses-windows
-          path: build/coloreses.exe
+          path: |
+            build/coloreses.exe
+            build/music/*.wav
           if-no-files-found: error
