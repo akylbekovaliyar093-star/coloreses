@@ -120,43 +120,77 @@ static void DrawColorEchoes(HDC target, ULONGLONG elapsed) {
     if (!g_snapshotDC || g_height <= 0 || g_width <= 0) return;
 
     const int halfHeight = std::max(1, g_height / 2);
-    const int travel = (int)((elapsed / 5ULL) % (ULONGLONG)halfHeight);
+    const int travel = (int)((elapsed / 4ULL) % (ULONGLONG)halfHeight);
     const int topY = -travel;
     const int bottomY = halfHeight - travel;
 
+    // Fast, high-saturation palette cycling like the reference clip.
     const COLORREF colors[] = {
-        RGB(255, 25, 65), RGB(20, 105, 255), RGB(20, 255, 115),
-        RGB(190, 35, 255), RGB(255, 210, 20), RGB(0, 235, 235)
+        RGB(255, 0, 175),   // hot pink
+        RGB(180, 255, 0),   // acid green
+        RGB(0, 75, 255),    // electric blue
+        RGB(255, 225, 0),   // vivid yellow
+        RGB(0, 245, 235),   // cyan
+        RGB(255, 55, 0),    // orange-red
+        RGB(155, 0, 255),   // violet
+        RGB(20, 255, 80)    // neon green
     };
-    const unsigned phase = (unsigned)(elapsed / 115ULL);
+    const unsigned phase = (unsigned)(elapsed / 280ULL);
+    const unsigned pulse = (unsigned)(elapsed / 75ULL);
 
-    // Main image: rapid, changing color tint with independently shifting bands.
-    const COLORREF mainColor = colors[(phase / 2U) % 6U];
+    // Strong full-screen color cycling, with abrupt changes and pulsing intensity.
+    const COLORREF mainColor = colors[(phase / 2U) % 8U];
     DrawTint(target, 0, 0, g_width, g_height, mainColor,
-             (BYTE)(42 + (phase % 4U) * 13U));
+             (BYTE)(105 + (pulse % 4U) * 25U));
 
-    const int bandY = (int)((phase * 37U) % (unsigned)g_height);
-    const int bandHeight = std::max(24, g_height / 5);
-    DrawTint(target, 0, bandY, g_width, bandHeight,
-             colors[(phase / 3U + 2U) % 6U], 105);
+    // Multiple wide, independently colored horizontal zones.
+    const int bandHeight = std::max(30, g_height / 4);
+    for (int i = 0; i < 4; ++i) {
+        const int y = (int)((elapsed / (3ULL + (unsigned long long)i) +
+                            (unsigned long long)i * (g_height / 4)) %
+                            (ULONGLONG)g_height);
+        DrawTint(target, 0, y, g_width, bandHeight,
+                 colors[(phase / 2U + (unsigned)i * 2U + 1U) % 8U],
+                 (BYTE)(95 + ((pulse + (unsigned)i * 17U) % 3U) * 35U));
+    }
 
-    // Two half-height screen copies scroll upward at the top and bottom.
-    const int copyHeight = halfHeight;
+    // Two screen copies scroll upward; each copy has its own color cycle.
     const int positions[2] = { topY, bottomY };
     for (int i = 0; i < 2; ++i) {
         const int y = positions[i];
         const int sourceY = (i == 0) ? g_height / 4 : 0;
-        StretchBlt(target, 0, y, g_width, copyHeight,
+        StretchBlt(target, 0, y, g_width, halfHeight,
                    g_snapshotDC, 0, sourceY, g_width, g_height / 2, SRCCOPY);
-        const COLORREF copyColor = colors[(phase / 2U + (unsigned)(i * 2 + 1)) % 6U];
-        DrawTint(target, 0, y, g_width, copyHeight, copyColor,
-                 (BYTE)(85 + ((phase + (unsigned)i * 31U) % 4U) * 18U));
+
+        const unsigned copyPhase = phase + (unsigned)(i * 3) +
+                                   (unsigned)(elapsed / (i == 0 ? 390ULL : 510ULL));
+        DrawTint(target, 0, y, g_width, halfHeight,
+                 colors[(copyPhase / 2U) % 8U],
+                 (BYTE)(125 + ((pulse + (unsigned)i * 2U) % 3U) * 35U));
+
+        // Bright offset strips give the copies a split-color / RGB-fringe look.
+        const int fringe = 4 + (int)((pulse + (unsigned)i * 5U) % 13U);
+        DrawTint(target, (i == 0 ? fringe : 0), y + halfHeight / 3,
+                 g_width - fringe, std::max(16, halfHeight / 7),
+                 colors[(copyPhase / 2U + 3U) % 8U], 165);
     }
 
-    // Separate moving color strips make the copies change differently.
-    const int stripY = (int)((elapsed / 3ULL + 97ULL) % (ULONGLONG)g_height);
-    DrawTint(target, 0, stripY, g_width, std::max(12, g_height / 12),
-             colors[(phase / 2U + 4U) % 6U], 145);
+    // Rapidly moving neon scan bars, each with a different hue.
+    for (int i = 0; i < 3; ++i) {
+        const int stripY = (int)((elapsed / (2ULL + (unsigned long long)i) +
+                                  (unsigned long long)i * 173ULL) %
+                                  (ULONGLONG)g_height);
+        DrawTint(target, 0, stripY, g_width, std::max(10, g_height / 16),
+                 colors[(phase + (unsigned)i * 3U + 4U) % 8U], 175);
+    }
+
+    // Short inversion pulses reproduce the sharp, noisy color flips in the clip.
+    if ((pulse % 5U) < 2U) {
+        const int x = (int)((elapsed / 7ULL) % (ULONGLONG)std::max(1, g_width / 2));
+        const int y = (int)((elapsed / 5ULL) % (ULONGLONG)std::max(1, g_height));
+        PatBlt(target, x, y, std::max(40, g_width / 3),
+               std::max(24, g_height / 9), DSTINVERT);
+    }
 }
 
 static void PaintDistortion(HWND hwnd) {
