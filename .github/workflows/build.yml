@@ -5,6 +5,9 @@ on:
   push:
     branches: [ "main" ]
 
+env:
+  VERSION: 1.0.1
+
 jobs:
   build:
     runs-on: windows-latest
@@ -29,7 +32,7 @@ jobs:
             $durationText = & ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $_.FullName
             $duration = [double]::Parse($durationText, [Globalization.CultureInfo]::InvariantCulture)
             $maxStart = [Math]::Max(0, $duration - 7)
-            $positions = @(0.32, 0.42, 0.52, 0.62)
+            $positions = @(0.32, 0.48, 0.64, 0.78, 0.88)
             $part = 0
             foreach ($position in $positions) {
               $part++
@@ -44,13 +47,16 @@ jobs:
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib winmm.lib /OUT:build\coloreses.exe
+          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib winmm.lib /OUT:build\coloreses-%VERSION%.exe
+          if errorlevel 1 exit /b 1
+          echo %VERSION%>build\VERSION.txt
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
-          name: coloreses-windows
+          name: coloreses-${{ env.VERSION }}-windows
           path: |
-            build/coloreses.exe
+            build/coloreses-${{ env.VERSION }}.exe
+            build/VERSION.txt
             build/music/*.wav
           if-no-files-found: error
