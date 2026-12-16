@@ -13,6 +13,7 @@
 #include <string>
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "msimg32.lib")
 
 static HBITMAP g_snapshot = nullptr;
 static HDC g_snapshotDC = nullptr;
@@ -84,6 +85,80 @@ static void MusicLoop() {
     PlaySoundW(nullptr, nullptr, 0);
 }
 
+
+static void DrawTint(HDC target, int x, int y, int width, int height,
+                     COLORREF color, BYTE alpha) {
+    const int left = std::max(0, x);
+    const int top = std::max(0, y);
+    const int right = std::min(g_width, x + width);
+    const int bottom = std::min(g_height, y + height);
+    if (right <= left || bottom <= top) return;
+
+    HDC colorDC = CreateCompatibleDC(target);
+    HBITMAP pixel = CreateCompatibleBitmap(target, 1, 1);
+    if (!colorDC || !pixel) {
+        if (pixel) DeleteObject(pixel);
+        if (colorDC) DeleteDC(colorDC);
+        return;
+    }
+    HGDIOBJ oldBitmap = SelectObject(colorDC, pixel);
+    HBRUSH brush = CreateSolidBrush(color);
+    RECT onePixel{0, 0, 1, 1};
+    FillRect(colorDC, &onePixel, brush);
+    DeleteObject(brush);
+
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, 0};
+    AlphaBlend(target, left, top, right - left, bottom - top,
+               colorDC, 0, 0, 1, 1, blend);
+
+    SelectObject(colorDC, oldBitmap);
+    DeleteObject(pixel);
+    DeleteDC(colorDC);
+}
+
+static void DrawColorEchoes(HDC target, ULONGLONG elapsed) {
+    if (!g_snapshotDC || g_height <= 0 || g_width <= 0) return;
+
+    const int halfHeight = std::max(1, g_height / 2);
+    const int travel = (int)((elapsed / 5ULL) % (ULONGLONG)halfHeight);
+    const int topY = -travel;
+    const int bottomY = halfHeight - travel;
+
+    const COLORREF colors[] = {
+        RGB(255, 25, 65), RGB(20, 105, 255), RGB(20, 255, 115),
+        RGB(190, 35, 255), RGB(255, 210, 20), RGB(0, 235, 235)
+    };
+    const unsigned phase = (unsigned)(elapsed / 115ULL);
+
+    // Main image: rapid, changing color tint with independently shifting bands.
+    const COLORREF mainColor = colors[(phase / 2U) % 6U];
+    DrawTint(target, 0, 0, g_width, g_height, mainColor,
+             (BYTE)(42 + (phase % 4U) * 13U));
+
+    const int bandY = (int)((phase * 37U) % (unsigned)g_height);
+    const int bandHeight = std::max(24, g_height / 5);
+    DrawTint(target, 0, bandY, g_width, bandHeight,
+             colors[(phase / 3U + 2U) % 6U], 105);
+
+    // Two half-height screen copies scroll upward at the top and bottom.
+    const int copyHeight = halfHeight;
+    const int positions[2] = { topY, bottomY };
+    for (int i = 0; i < 2; ++i) {
+        const int y = positions[i];
+        const int sourceY = (i == 0) ? g_height / 4 : 0;
+        StretchBlt(target, 0, y, g_width, copyHeight,
+                   g_snapshotDC, 0, sourceY, g_width, g_height / 2, SRCCOPY);
+        const COLORREF copyColor = colors[(phase / 2U + (unsigned)(i * 2 + 1)) % 6U];
+        DrawTint(target, 0, y, g_width, copyHeight, copyColor,
+                 (BYTE)(85 + ((phase + (unsigned)i * 31U) % 4U) * 18U));
+    }
+
+    // Separate moving color strips make the copies change differently.
+    const int stripY = (int)((elapsed / 3ULL + 97ULL) % (ULONGLONG)g_height);
+    DrawTint(target, 0, stripY, g_width, std::max(12, g_height / 12),
+             colors[(phase / 2U + 4U) % 6U], 145);
+}
+
 static void PaintDistortion(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC target = BeginPaint(hwnd, &ps);
@@ -93,8 +168,8 @@ static void PaintDistortion(HWND hwnd) {
     if (g_snapshotDC) {
         const ULONGLONG elapsed = GetTickCount64() - g_started;
         const double t = elapsed / 1000.0;
-        const int mode = (int)((elapsed / 11000ULL) % 5ULL);
-        const int band = (mode == 2) ? 9 : 18;
+        const int mode = (int)((elapsed / 11000ULL) % 6ULL);
+        const int band = (mode == 2 || mode == 5) ? 9 : 18;
 
         for (int y = 0; y < g_height; y += band) {
             const int h = std::min(band, g_height - y);
@@ -118,9 +193,13 @@ static void PaintDistortion(HWND hwnd) {
                 dx = (int)(sin(y * 0.06 + t * 1.2) * 28);
                 sy = std::clamp(y + (int)(sin(t * 1.8 + y * 0.01) * 10), 0, g_height - h);
                 break;
-            default: // Slow wave with occasional jitter
+            case 4: // Slow wave with occasional jitter
                 dx = (int)(sin(y * 0.025 - t * 2.8) * 19);
                 if (((y / band) % 11) == 0) dx += (int)(sin(t * 13.0) * 12);
+                break;
+            default: // New upward-moving color echo mode
+                sy = (y + (int)(elapsed / 5ULL)) % g_height;
+                dx = (int)(sin(t * 8.0 + y * 0.04) * 18);
                 break;
             }
 
@@ -140,6 +219,11 @@ static void PaintDistortion(HWND hwnd) {
             const int shake = (int)(sin(t * 9.0) * 5);
             if (shake > 0) BitBlt(target, 0, 0, g_width - shake, g_height, target, shake, 0, SRCCOPY);
         }
+    }
+
+    // New mode: rapidly changing color parameters and two upward-moving screen echoes.
+    if (((GetTickCount64() - g_started) / 11000ULL) % 6ULL == 5ULL) {
+        DrawColorEchoes(target, GetTickCount64() - g_started);
     }
 
     // Random digital artifacts: brief RGB bars, scanline flashes and image tearing.
